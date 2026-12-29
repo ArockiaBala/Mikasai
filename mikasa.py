@@ -1,21 +1,46 @@
-import pyttsx3
+
+import os
+import re
+import json
+import time
+import ctypes
+import shutil
+import threading
+import subprocess
 import webbrowser
 import datetime
-import speech_recognition as sr
-from urllib.parse import quote
-import subprocess
-import ctypes
-import os
 import platform
-import time
+
+from pathlib import Path
+from urllib.parse import quote
+
+import pyttsx3
+import speech_recognition as sr
 import requests
-
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
+import psutil
+import pyautogui
 
 
+# =====================================================
+# MIKASA AI - CONFIGURATION
+# =====================================================
+
+APP_NAME = "Mikasa"
+
+BASE_DIR = Path(__file__).resolve().parent
+
+NOTES_FILE = BASE_DIR / "mikasa_notes.json"
+REMINDERS_FILE = BASE_DIR / "mikasa_reminders.json"
+HISTORY_FILE = BASE_DIR / "mikasa_history.json"
+
+running = True
+
+reminder_lock = threading.Lock()
+
+
+# =====================================================
+# TEXT TO SPEECH
+# =====================================================
 
 engine = pyttsx3.init()
 
@@ -26,44 +51,139 @@ try:
         engine.setProperty("voice", voices[1].id)
     elif len(voices) > 0:
         engine.setProperty("voice", voices[0].id)
-except Exception:
-    pass
+except Exception as e:
+    print("Voice selection error:", e)
 
 engine.setProperty("rate", 165)
 engine.setProperty("volume", 1.0)
 
 
-def mikasa_speak(text):
-    print("Mikasa:", text)
+def log_history(role, message):
 
     try:
-        engine.say(text)
+        history = []
+
+        if HISTORY_FILE.exists():
+            with open(HISTORY_FILE, "r", encoding="utf-8") as file:
+                history = json.load(file)
+
+        history.append({
+            "role": role,
+            "message": str(message),
+            "time": datetime.datetime.now().strftime(
+                "%d-%m-%Y %I:%M:%S %p"
+            )
+        })
+
+        # Keep latest 500 records
+        history = history[-500:]
+
+        with open(HISTORY_FILE, "w", encoding="utf-8") as file:
+            json.dump(history, file, indent=4)
+
+    except Exception as e:
+        print("History error:", e)
+
+
+def mikasa_speak(text):
+
+    print("\nMikasa:", text)
+
+    log_history("Mikasa", text)
+
+    try:
+        engine.say(str(text))
         engine.runAndWait()
+
     except Exception as e:
         print("TTS Error:", e)
 
 
+# =====================================================
+# VOICE RECOGNITION
+# =====================================================
+
+recognizer = sr.Recognizer()
 
 
-client = None
-
-if OpenAI is not None:
+def listen():
 
     try:
 
-        if os.getenv("OPENAI_API_KEY"):
-            client = OpenAI()
+        with sr.Microphone() as source:
+
+            print("\nMikasa is listening...")
+            print("Speak now...")
+
+            recognizer.adjust_for_ambient_noise(
+                source,
+                duration=0.5
+            )
+
+            audio = recognizer.listen(
+                source,
+                timeout=5,
+                phrase_time_limit=10
+            )
+
+        print("Processing...")
+
+        text = recognizer.recognize_google(
+            audio,
+            language="en-IN"
+        )
+
+        print("You:", text)
+
+        log_history("User", text)
+
+        return text.lower().strip()
+
+    except sr.WaitTimeoutError:
+        print("No speech detected.")
+        return ""
+
+    except sr.UnknownValueError:
+        print("Mikasa could not understand.")
+        return ""
+
+    except sr.RequestError as e:
+        print("Speech recognition error:", e)
+        mikasa_speak("Speech recognition internet problem.")
+        return ""
 
     except Exception as e:
+        print("Microphone error:", e)
+        mikasa_speak("Please check your microphone.")
+        return ""
 
-        print("OpenAI setup error:", e)
+
+# =====================================================
+# TEXT INPUT
+# =====================================================
+
+def text_input():
+
+    try:
+
+        command = input("\nYou: ").strip().lower()
+
+        if command:
+            log_history("User", command)
+
+        return command
+
+    except (KeyboardInterrupt, EOFError):
+        return "stop mikasa"
 
 
-
+# =====================================================
+# CHROME CONTROL
+# =====================================================
 
 def get_chrome_path():
 
-    possible_paths = [
+    paths = [
 
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
 
@@ -72,9 +192,10 @@ def get_chrome_path():
         os.path.expandvars(
             r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
         )
+
     ]
 
-    for path in possible_paths:
+    for path in paths:
 
         if os.path.exists(path):
             return path
@@ -84,20 +205,16 @@ def get_chrome_path():
 
 def open_chrome(url=None):
 
-    chrome_path = get_chrome_path()
-
     try:
 
-        if chrome_path:
+        chrome = get_chrome_path()
+
+        if chrome:
 
             if url:
-                subprocess.Popen(
-                    [chrome_path, url]
-                )
+                subprocess.Popen([chrome, url])
             else:
-                subprocess.Popen(
-                    [chrome_path]
-                )
+                subprocess.Popen([chrome])
 
         else:
 
@@ -114,363 +231,94 @@ def open_chrome(url=None):
             webbrowser.open(url)
 
 
-def listen():
+# =====================================================
+# GOOGLE SEARCH
+# =====================================================
 
-    recognizer = sr.Recognizer()
+def google_search(query):
 
-    try:
-
-        with sr.Microphone() as source:
-
-            print("Mikasa is listening...")
-            print("Speak now...")
-
-            recognizer.adjust_for_ambient_noise(
-                source,
-                duration=0.5
-            )
-
-            try:
-
-                audio = recognizer.listen(
-                    source,
-                    timeout=5,
-                    phrase_time_limit=10
-                )
-
-            except sr.WaitTimeoutError:
-
-                print("No speech detected.")
-                return ""
-
-    except Exception as e:
-
-        print("Microphone Error:", e)
-
-        mikasa_speak(
-            "Microphone problem. Please check your microphone."
-        )
-
-        return ""
-
-
-    print("Processing...")
-
-    try:
-
-        text = recognizer.recognize_google(audio)
-
-        print("You:", text)
-
-        return text.lower().strip()
-
-
-    except sr.UnknownValueError:
-
-        print("Mikasa: I couldn't understand you.")
-
-        return ""
-
-
-    except sr.RequestError as e:
-
-        print(
-            "Speech recognition internet error:",
-            e
-        )
-
-        mikasa_speak(
-            "Speech recognition internet problem."
-        )
-
-        return ""
-
-
-    except Exception as e:
-
-        print(
-            "Speech recognition error:",
-            e
-        )
-
-        return ""
-
-
-
-def ask_ai(question):
-
-    try:
-        mikasa_speak("Thinking...")
-
-        response = ollama.chat(
-            model="qwen2.5:3b",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are Mikasa, a helpful personal AI assistant. "
-                        "Answer clearly and naturally. "
-                        "Keep answers reasonably short because your answer "
-                        "will be spoken using text to speech. "
-                        "For programming questions, explain with simple examples."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": question
-                }
-            ]
-        )
-
-        answer = response["message"]["content"].strip()
-
-        print("AI:", answer)
-        mikasa_speak(answer)
-
-    except Exception as e:
-        print("Ollama AI Error:", e)
-        mikasa_speak(
-            "Sorry bro, I could not connect to the local AI."
-        )
-def ask_ai(question):
-
-    global client
-
-    if client is None:
-
-        mikasa_speak(
-            "OpenAI API key is not configured."
-        )
-
-        print()
-        print("Set your OPENAI_API_KEY environment variable.")
-        print()
-
+    if not query:
+        mikasa_speak("What should I search for?")
         return
 
+    mikasa_speak("Searching Google for " + query)
 
-    try:
+    url = "https://www.google.com/search?q=" + quote(query)
 
-        mikasa_speak("Thinking...")
-
-        response = client.responses.create(
-
-            model="gpt-5",
-
-            instructions=(
-                "You are Mikasa, a helpful personal AI assistant. "
-                "Answer clearly and naturally. "
-                "Keep answers reasonably short because "
-                "your answer will be spoken using text to speech. "
-                "For programming questions, explain with simple examples."
-            ),
-
-            input=question
-        )
-
-        answer = response.output_text.strip()
-
-        print("AI:", answer)
-
-        mikasa_speak(answer)
+    open_chrome(url)
 
 
-    except Exception as e:
+# =====================================================
+# YOUTUBE SEARCH
+# =====================================================
 
-        print("AI Error:", e)
+def youtube_search(query):
 
-        mikasa_speak(
-            "Sorry bro, I could not connect to the AI."
-        )
-
-
-
-def volume_up():
-
-    mikasa_speak(
-        "Increasing volume."
-    )
-
-    for _ in range(5):
-
-        ctypes.windll.user32.keybd_event(
-            0xAF,
-            0,
-            0,
-            0
-        )
-
-        ctypes.windll.user32.keybd_event(
-            0xAF,
-            0,
-            2,
-            0
-        )
-
-
-def volume_down():
-
-    mikasa_speak(
-        "Decreasing volume."
-    )
-
-    for _ in range(5):
-
-        ctypes.windll.user32.keybd_event(
-            0xAE,
-            0,
-            0,
-            0
-        )
-
-        ctypes.windll.user32.keybd_event(
-            0xAE,
-            0,
-            2,
-            0
-        )
-
-
-def mute_volume():
-
-    mikasa_speak(
-        "Muting volume."
-    )
-
-    ctypes.windll.user32.keybd_event(
-        0xAD,
-        0,
-        0,
-        0
-    )
-
-    ctypes.windll.user32.keybd_event(
-        0xAD,
-        0,
-        2,
-        0
-    )
-
-
-
-def battery_status():
-
-    try:
-
-        import psutil
-
-        battery = psutil.sensors_battery()
-
-        if battery is None:
-
-            mikasa_speak(
-                "Battery information is not available."
-            )
-
-            return
-
-        percent = battery.percent
-
-        if battery.power_plugged:
-
-            status = "charging"
-
-        else:
-
-            status = "not charging"
-
-        mikasa_speak(
-            f"Battery is {percent} percent and {status}."
-        )
-
-
-    except ImportError:
-
-        mikasa_speak(
-            "Please install psutil to check battery."
-        )
-
-        print(
-            "Run: pip install psutil"
-        )
-
-
-    except Exception as e:
-
-        print("Battery error:", e)
-
-        mikasa_speak(
-            "I could not check the battery."
-        )
-
-
-
-def take_screenshot():
-
-    try:
-
-        import pyautogui
-
-    except ImportError:
-
-        mikasa_speak(
-            "Please install pyautogui first."
-        )
-
-        print(
-            "Run: pip install pyautogui"
-        )
-
+    if not query:
+        mikasa_speak("What should I search on YouTube?")
         return
 
+    mikasa_speak("Searching YouTube for " + query)
 
-    try:
+    url = (
+        "https://www.youtube.com/results?search_query="
+        + quote(query)
+    )
 
-        desktop = os.path.join(
-            os.path.expanduser("~"),
-            "Desktop"
-        )
-
-        filename = datetime.datetime.now().strftime(
-            "mikasa_screenshot_%Y%m%d_%H%M%S.png"
-        )
-
-        path = os.path.join(
-            desktop,
-            filename
-        )
-
-        image = pyautogui.screenshot()
-
-        image.save(path)
-
-        print(
-            "Screenshot saved:",
-            path
-        )
-
-        mikasa_speak(
-            "Screenshot saved on your desktop."
-        )
+    open_chrome(url)
 
 
-    except Exception as e:
+def play_song(song):
 
-        print("Screenshot error:", e)
+    if not song:
+        mikasa_speak("Which song should I search for?")
+        return
 
-        mikasa_speak(
-            "I could not take the screenshot."
-        )
+    mikasa_speak("Searching for " + song)
+
+    youtube_search(song)
 
 
+# =====================================================
+# DATE AND TIME
+# =====================================================
+
+def tell_time():
+
+    current_time = datetime.datetime.now().strftime(
+        "%I:%M %p"
+    )
+
+    mikasa_speak("The current time is " + current_time)
+
+
+def tell_date():
+
+    today = datetime.datetime.now().strftime(
+        "%d %B %Y"
+    )
+
+    mikasa_speak("Today's date is " + today)
+
+
+def tell_day():
+
+    today = datetime.datetime.now().strftime("%A")
+
+    mikasa_speak("Today is " + today)
+
+
+# =====================================================
+# WEATHER
+# =====================================================
 
 def weather():
 
     try:
 
         response = requests.get(
-            "https://wttr.in/?format=%C+%t",
-            timeout=5
+            "https://wttr.in/?format=3",
+            timeout=10
         )
 
         if response.status_code == 200:
@@ -479,108 +327,590 @@ def weather():
 
             print("Weather:", result)
 
-            mikasa_speak(
-                "Current weather is " + result
-            )
+            mikasa_speak("Current weather is " + result)
 
         else:
 
-            mikasa_speak(
-                "I could not get the weather."
-            )
-
+            mikasa_speak("Weather service is unavailable.")
 
     except Exception as e:
 
         print("Weather error:", e)
 
-        mikasa_speak(
-            "Weather service is unavailable."
+        mikasa_speak("I could not get weather information.")
+
+
+# =====================================================
+# VOLUME CONTROL
+# =====================================================
+
+def volume_up():
+
+    mikasa_speak("Increasing volume.")
+
+    for _ in range(5):
+
+        ctypes.windll.user32.keybd_event(
+            0xAF, 0, 0, 0
+        )
+
+        ctypes.windll.user32.keybd_event(
+            0xAF, 0, 2, 0
         )
 
 
+def volume_down():
 
-def play_song(song_name):
+    mikasa_speak("Decreasing volume.")
 
-    if not song_name:
+    for _ in range(5):
+
+        ctypes.windll.user32.keybd_event(
+            0xAE, 0, 0, 0
+        )
+
+        ctypes.windll.user32.keybd_event(
+            0xAE, 0, 2, 0
+        )
+
+
+def mute_volume():
+
+    mikasa_speak("Changing mute setting.")
+
+    ctypes.windll.user32.keybd_event(
+        0xAD, 0, 0, 0
+    )
+
+    ctypes.windll.user32.keybd_event(
+        0xAD, 0, 2, 0
+    )
+
+
+# =====================================================
+# BATTERY STATUS
+# =====================================================
+
+def battery_status():
+
+    try:
+
+        battery = psutil.sensors_battery()
+
+        if battery is None:
+
+            mikasa_speak("Battery information is unavailable.")
+            return
+
+        percent = battery.percent
+
+        status = (
+            "charging"
+            if battery.power_plugged
+            else "not charging"
+        )
 
         mikasa_speak(
-            "Which song should I play?"
+            f"Battery is {percent} percent and {status}."
+        )
+
+    except Exception as e:
+
+        print("Battery error:", e)
+
+        mikasa_speak("Unable to check battery.")
+
+
+# =====================================================
+# SYSTEM INFORMATION
+# =====================================================
+
+def system_information():
+
+    try:
+
+        cpu = psutil.cpu_percent(interval=1)
+
+        ram = psutil.virtual_memory()
+
+        disk = psutil.disk_usage(
+            os.path.abspath(os.sep)
+        )
+
+        mikasa_speak(
+            f"CPU usage is {cpu} percent."
+        )
+
+        mikasa_speak(
+            f"RAM usage is {ram.percent} percent."
+        )
+
+        mikasa_speak(
+            f"Disk usage is {disk.percent} percent."
+        )
+
+        mikasa_speak(
+            "Your operating system is " + platform.system()
+        )
+
+        mikasa_speak(
+            "Your processor is " + platform.processor()
+        )
+
+    except Exception as e:
+
+        print("System error:", e)
+
+        mikasa_speak("Unable to get system information.")
+
+
+# =====================================================
+# SCREENSHOT
+# =====================================================
+
+def take_screenshot():
+
+    try:
+
+        desktop = Path.home() / "Desktop"
+
+        desktop.mkdir(exist_ok=True)
+
+        filename = datetime.datetime.now().strftime(
+            "mikasa_screenshot_%Y%m%d_%H%M%S.png"
+        )
+
+        path = desktop / filename
+
+        image = pyautogui.screenshot()
+
+        image.save(str(path))
+
+        print("Screenshot saved:", path)
+
+        mikasa_speak("Screenshot saved on your desktop.")
+
+    except Exception as e:
+
+        print("Screenshot error:", e)
+
+        mikasa_speak("Unable to take screenshot.")
+
+
+# =====================================================
+# CLIPBOARD MANAGER
+# =====================================================
+
+def read_clipboard():
+
+    try:
+
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+
+        try:
+            content = root.clipboard_get()
+        finally:
+            root.destroy()
+
+        if content:
+
+            print("Clipboard:", content)
+
+            mikasa_speak(
+                "Your clipboard contains: " + content[:300]
+            )
+
+        else:
+
+            mikasa_speak("Clipboard is empty.")
+
+    except Exception as e:
+
+        print("Clipboard error:", e)
+
+        mikasa_speak("Unable to read clipboard.")
+
+
+# =====================================================
+# SMART FOLDER ACCESS
+# =====================================================
+
+def open_folder(folder_name):
+
+    folders = {
+
+        "downloads": Path.home() / "Downloads",
+
+        "documents": Path.home() / "Documents",
+
+        "desktop": Path.home() / "Desktop",
+
+        "pictures": Path.home() / "Pictures",
+
+        "music": Path.home() / "Music"
+
+    }
+
+    folder = folders.get(folder_name)
+
+    if folder and folder.exists():
+
+        os.startfile(str(folder))
+
+        mikasa_speak(
+            "Opening " + folder_name
+        )
+
+    else:
+
+        mikasa_speak("Folder not found.")
+
+
+# =====================================================
+# SMART NOTES
+# =====================================================
+
+def load_notes():
+
+    if not NOTES_FILE.exists():
+        return []
+
+    try:
+
+        with open(NOTES_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except Exception:
+        return []
+
+
+def save_note(note):
+
+    if not note:
+        mikasa_speak("Please tell me your note.")
+        return
+
+    try:
+
+        notes = load_notes()
+
+        notes.append({
+
+            "note": note,
+
+            "date": datetime.datetime.now().strftime(
+                "%d-%m-%Y %I:%M %p"
+            )
+
+        })
+
+        with open(NOTES_FILE, "w", encoding="utf-8") as file:
+
+            json.dump(notes, file, indent=4)
+
+        mikasa_speak("Your note has been saved.")
+
+    except Exception as e:
+
+        print("Note error:", e)
+
+        mikasa_speak("Unable to save note.")
+
+
+def show_notes():
+
+    notes = load_notes()
+
+    if not notes:
+
+        mikasa_speak("You have no saved notes.")
+        return
+
+    mikasa_speak(
+        f"You have {len(notes)} saved notes."
+    )
+
+    for index, item in enumerate(notes, start=1):
+
+        print(
+            f"{index}. {item['note']} - {item['date']}"
+        )
+
+        mikasa_speak(
+            f"Note {index}: {item['note']}"
+        )
+
+
+# =====================================================
+# REMINDER SYSTEM
+# =====================================================
+
+def load_reminders():
+
+    if not REMINDERS_FILE.exists():
+        return []
+
+    try:
+
+        with open(REMINDERS_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except Exception:
+        return []
+
+
+def save_reminders(reminders):
+
+    with open(REMINDERS_FILE, "w", encoding="utf-8") as file:
+
+        json.dump(reminders, file, indent=4)
+
+
+def create_reminder(command):
+
+    pattern = (
+        r"remind(?: me)? in (\d+) "
+        r"(seconds?|minutes?|hours?) to (.+)"
+    )
+
+    match = re.search(pattern, command)
+
+    if not match:
+
+        mikasa_speak(
+            "Use this format: remind me in 10 minutes to study Java."
         )
 
         return
 
+    amount = int(match.group(1))
+
+    unit = match.group(2)
+
+    message = match.group(3).strip()
+
+    if amount <= 0 or amount > 100000:
+        mikasa_speak("Please provide a valid reminder time.")
+        return
+
+    if unit.startswith("second"):
+        seconds = amount
+
+    elif unit.startswith("minute"):
+        seconds = amount * 60
+
+    else:
+        seconds = amount * 3600
+
+    reminder_time = time.time() + seconds
+
+    reminder = {
+
+        "message": message,
+
+        "time": reminder_time,
+
+        "completed": False
+
+    }
+
+    with reminder_lock:
+
+        reminders = load_reminders()
+
+        reminders.append(reminder)
+
+        save_reminders(reminders)
+
     mikasa_speak(
-        "Searching YouTube for " + song_name
+        f"Reminder saved. I will remind you in {amount} {unit}."
     )
 
-    url = (
-        "https://www.youtube.com/results?search_query="
-        + quote(song_name)
+
+def reminder_worker():
+
+    while True:
+
+        try:
+
+            with reminder_lock:
+
+                reminders = load_reminders()
+
+                current_time = time.time()
+
+                updated = False
+
+                for reminder in reminders:
+
+                    if (
+                        not reminder["completed"]
+                        and current_time >= reminder["time"]
+                    ):
+
+                        reminder["completed"] = True
+
+                        updated = True
+
+                        message = reminder["message"]
+
+                        print("\nREMINDER:", message)
+
+                        mikasa_speak(
+                            "Reminder. " + message
+                        )
+
+                if updated:
+                    save_reminders(reminders)
+
+        except Exception as e:
+
+            print("Reminder error:", e)
+
+        time.sleep(2)
+
+
+def show_reminders():
+
+    with reminder_lock:
+        reminders = load_reminders()
+
+    pending = [
+        r for r in reminders
+        if not r["completed"]
+    ]
+
+    if not pending:
+
+        mikasa_speak("You have no pending reminders.")
+        return
+
+    mikasa_speak(
+        f"You have {len(pending)} pending reminders."
     )
 
-    open_chrome(url)
+    for reminder in pending:
 
+        reminder_date = datetime.datetime.fromtimestamp(
+            reminder["time"]
+        ).strftime("%d %B %I:%M %p")
 
-
-def google_search(query):
-
-    if not query:
+        print(
+            reminder["message"],
+            "-",
+            reminder_date
+        )
 
         mikasa_speak(
-            "What should I search for?"
+            reminder["message"]
         )
+
+
+# =====================================================
+# CONVERSATION HISTORY
+# =====================================================
+
+def show_history():
+
+    try:
+
+        if not HISTORY_FILE.exists():
+
+            mikasa_speak("No conversation history available.")
+            return
+
+        with open(HISTORY_FILE, "r", encoding="utf-8") as file:
+            history = json.load(file)
+
+        if not history:
+
+            mikasa_speak("No conversation history available.")
+            return
+
+        print("\n========== MIKASA HISTORY ==========")
+
+        for item in history[-20:]:
+
+            print(
+                item["time"],
+                item["role"] + ":",
+                item["message"]
+            )
+
+        print("====================================")
+
+        mikasa_speak("Latest conversation history displayed.")
+
+    except Exception as e:
+
+        print("History error:", e)
+
+
+# =====================================================
+# OPEN APPLICATIONS
+# =====================================================
+
+def open_application(name):
+
+    applications = {
+
+        "notepad": "notepad.exe",
+
+        "calculator": "calc.exe",
+
+        "file explorer": "explorer.exe",
+
+        "paint": "mspaint.exe"
+
+    }
+
+    if name == "vscode":
+
+        vscode = shutil.which("code")
+
+        if vscode:
+            subprocess.Popen([vscode])
+        else:
+            mikasa_speak("VS Code was not found.")
 
         return
 
-    mikasa_speak(
-        "Searching Google for " + query
-    )
+    application = applications.get(name)
 
-    url = (
-        "https://www.google.com/search?q="
-        + quote(query)
-    )
+    if application:
 
-    open_chrome(url)
+        try:
+
+            subprocess.Popen(application)
+
+            mikasa_speak("Opening " + name)
+
+        except Exception as e:
+
+            print("Application error:", e)
+
+            mikasa_speak("Unable to open application.")
 
 
-
-def youtube_search(query):
-
-    if not query:
-
-        open_chrome(
-            "https://www.youtube.com"
-        )
-
-        return
-
-    mikasa_speak(
-        "Searching YouTube for " + query
-    )
-
-    url = (
-        "https://www.youtube.com/results?search_query="
-        + quote(query)
-    )
-
-    open_chrome(url)
+# =====================================================
+# WINDOWS PC CONTROL
+# =====================================================
 
 def shutdown_pc():
 
     mikasa_speak(
-        "Are you sure you want to shutdown the computer? "
-        "Say yes or no."
+        "Do you want to shutdown your computer? "
+        "Type YES to confirm."
     )
 
-    confirmation = listen()
+    confirmation = input("Type YES to confirm: ").strip()
 
-    if "yes" in confirmation:
+    if confirmation.upper() == "YES":
 
-        mikasa_speak(
-            "Shutting down the computer in five seconds."
-        )
+        mikasa_speak("Shutting down in five seconds.")
 
         subprocess.Popen(
             ["shutdown", "/s", "/t", "5"]
@@ -588,25 +918,21 @@ def shutdown_pc():
 
     else:
 
-        mikasa_speak(
-            "Shutdown cancelled."
-        )
+        mikasa_speak("Shutdown cancelled.")
 
 
 def restart_pc():
 
     mikasa_speak(
-        "Are you sure you want to restart the computer? "
-        "Say yes or no."
+        "Do you want to restart your computer? "
+        "Type YES to confirm."
     )
 
-    confirmation = listen()
+    confirmation = input("Type YES to confirm: ").strip()
 
-    if "yes" in confirmation:
+    if confirmation.upper() == "YES":
 
-        mikasa_speak(
-            "Restarting the computer in five seconds."
-        )
+        mikasa_speak("Restarting in five seconds.")
 
         subprocess.Popen(
             ["shutdown", "/r", "/t", "5"]
@@ -614,10 +940,7 @@ def restart_pc():
 
     else:
 
-        mikasa_speak(
-            "Restart cancelled."
-        )
-
+        mikasa_speak("Restart cancelled.")
 
 
 def cancel_shutdown():
@@ -626,386 +949,288 @@ def cancel_shutdown():
         ["shutdown", "/a"]
     )
 
-    mikasa_speak(
-        "Shutdown cancelled."
+    mikasa_speak("Shutdown cancelled.")
+
+
+def lock_pc():
+
+    mikasa_speak("Locking your computer.")
+
+    ctypes.windll.user32.LockWorkStation()
+
+
+def sleep_pc():
+
+    mikasa_speak("Putting your computer to sleep.")
+
+    ctypes.windll.powrprof.SetSuspendState(
+        0, 1, 0
     )
 
+
+# =====================================================
+# BASIC LOCAL ASSISTANT RESPONSE
+# =====================================================
+
+def ask_ai(question):
+
+    """
+    No external LLM API or Ollama dependency.
+
+    This is a basic local fallback.
+    Connect your own_ai engine here when its interface is ready.
+    """
+
+    question = question.lower().strip()
+
+    responses = {
+
+        "hello": "Hello. How can I help you?",
+
+        "hi": "Hi. I am Mikasa.",
+
+        "who are you": "I am Mikasa, your desktop assistant.",
+
+        "what is your name": "My name is Mikasa.",
+
+        "how are you": "I am running properly.",
+
+        "thank you": "You are welcome.",
+
+        "thanks": "You are welcome.",
+
+        "what can you do": "I can control desktop commands, manage notes, reminders and search the web."
+
+    }
+
+    answer = responses.get(question)
+
+    if answer:
+
+        mikasa_speak(answer)
+
+    else:
+
+        mikasa_speak(
+            "I don't have a local answer for that yet. "
+            "You can say search followed by your question."
+        )
+
+
+# =====================================================
+# HELP
+# =====================================================
 
 def show_help():
 
-    mikasa_speak(
-        "I can open Google, YouTube, Chrome, "
-        "ChatGPT and Gmail."
-    )
+    commands = [
+
+        "Open Google",
+
+        "Open YouTube",
+
+        "Open Chrome",
+
+        "Open ChatGPT",
+
+        "Open Gmail",
+
+        "Open Instagram",
+
+        "Open WhatsApp",
+
+        "Open Spotify",
+
+        "Open VS Code",
+
+        "Open Notepad",
+
+        "Open Calculator",
+
+        "Open File Explorer",
+
+        "Search Java Spring Boot",
+
+        "YouTube search Python",
+
+        "Play song name",
+
+        "What time is it",
+
+        "What is today's date",
+
+        "What day is today",
+
+        "Weather",
+
+        "Battery status",
+
+        "System information",
+
+        "Volume up",
+
+        "Volume down",
+
+        "Mute",
+
+        "Take screenshot",
+
+        "Read clipboard",
+
+        "Open downloads",
+
+        "Open documents",
+
+        "Open desktop",
+
+        "Save note learn Java",
+
+        "Show notes",
+
+        "Remind me in 10 minutes to study Java",
+
+        "Show reminders",
+
+        "Show history",
+
+        "Lock computer",
+
+        "Sleep computer",
+
+        "Shutdown computer",
+
+        "Restart computer",
+
+        "Cancel shutdown",
+
+        "Stop Mikasa"
+
+    ]
+
+    print("\n========== MIKASA COMMANDS ==========")
+
+    for command in commands:
+        print("-", command)
+
+    print("=====================================")
 
     mikasa_speak(
-        "I can open VS Code, Notepad, Calculator "
-        "and File Explorer."
+        "I have displayed all available commands."
     )
 
-    mikasa_speak(
-        "I can control volume, check battery, "
-        "take screenshots and tell the weather."
-    )
 
-    mikasa_speak(
-        "I can search Google and YouTube."
-    )
-
-    mikasa_speak(
-        "I can play songs and answer questions using AI."
-    )
-
-    mikasa_speak(
-        "I can shutdown or restart the computer."
-    )
-
+# =====================================================
+# COMMAND PROCESSING ENGINE
+# =====================================================
 
 def handle_command(command):
 
+    global running
+
     command = command.lower().strip()
 
-    print()
-    print("Command:", command)
-    print()
+    if not command:
+        return True
 
+    print("\nCommand:", command)
 
-    if (
-        "stop mikasa" in command
-        or "stop mika" in command
-        or command == "stop"
-        or "goodbye mikasa" in command
-    ):
+    # STOP
 
-        mikasa_speak(
-            "Okay bro. Goodbye."
-        )
+    if command in [
+        "stop",
+        "stop mikasa",
+        "goodbye mikasa",
+        "exit mikasa"
+    ]:
+
+        mikasa_speak("Goodbye. Mikasa is stopping.")
 
         return False
 
-
-    if "open google" in command:
-
-        mikasa_speak(
-            "Opening Google."
-        )
-
-        open_chrome(
-            "https://www.google.com"
-        )
-
-        return True
-
-
-    if command == "open youtube" or command == "youtube":
-
-        mikasa_speak(
-            "Opening YouTube."
-        )
-
-        open_chrome(
-            "https://www.youtube.com"
-        )
-
-        return True
-
-
-    if "open chrome" in command:
-
-        mikasa_speak(
-            "Opening Chrome."
-        )
-
-        open_chrome()
-
-        return True
-
-
-    if "open chatgpt" in command:
-
-        mikasa_speak(
-            "Opening ChatGPT."
-        )
-
-        open_chrome(
-            "https://chatgpt.com"
-        )
-
-        return True
-
-
-    if "open gmail" in command:
-
-        mikasa_speak(
-            "Opening Gmail."
-        )
-
-        open_chrome(
-            "https://mail.google.com"
-        )
-
-        return True
-
-
-    if "open instagram" in command:
-
-        mikasa_speak(
-            "Opening Instagram."
-        )
-
-        open_chrome(
-            "https://www.instagram.com"
-        )
-
-        return True
-
-
-    if "open whatsapp" in command:
-
-        mikasa_speak(
-            "Opening WhatsApp."
-        )
-
-        open_chrome(
-            "https://web.whatsapp.com"
-        )
-
-        return True
-
-
-    if "open spotify" in command:
-
-        mikasa_speak(
-            "Opening Spotify."
-        )
-
-        open_chrome(
-            "https://open.spotify.com"
-        )
-
-        return True
-
+    # HELP
 
     if (
-        "open vs code" in command
-        or "open visual studio code" in command
+        command in ["help", "help me"]
+        or "what can you do" in command
+        or "mikasa commands" in command
     ):
 
-        mikasa_speak(
-            "Opening Visual Studio Code."
-        )
-
-        vscode_path = (
-            r"C:\Users\arockia bala"
-            r"\AppData\Local\Programs"
-            r"\Microsoft VS Code\Code.exe"
-        )
-
-        try:
-
-            if os.path.exists(vscode_path):
-
-                subprocess.Popen(
-                    vscode_path
-                )
-
-            else:
-
-                subprocess.Popen(
-                    "code"
-                )
-
-        except Exception:
-
-            mikasa_speak(
-                "VS Code could not be opened."
-            )
-
+        show_help()
         return True
 
+    # GREETING
 
-    if "open notepad" in command:
+    if command in ["hello", "hi", "hello mikasa", "hi mikasa"]:
 
-        mikasa_speak(
-            "Opening Notepad."
-        )
-
-        subprocess.Popen(
-            "notepad.exe"
-        )
-
+        mikasa_speak("Hello. How can I help you?")
         return True
 
+    # NOTES
+
+    if command.startswith("save note "):
+
+        save_note(command[len("save note "):].strip())
+        return True
+
+    if command in ["show notes", "read notes", "read my notes"]:
+
+        show_notes()
+        return True
+
+    # REMINDERS
+
+    if command.startswith("remind"):
+
+        create_reminder(command)
+        return True
+
+    if command in ["show reminders", "my reminders"]:
+
+        show_reminders()
+        return True
+
+    # HISTORY
+
+    if command in ["show history", "conversation history"]:
+
+        show_history()
+        return True
+
+    # SYSTEM INFORMATION
 
     if (
-        "open calculator" in command
-        or "open calc" in command
+        "system information" in command
+        or "computer status" in command
     ):
 
-        mikasa_speak(
-            "Opening Calculator."
-        )
-
-        subprocess.Popen(
-            "calc.exe"
-        )
-
+        system_information()
         return True
 
+    # BATTERY
 
-    if (
-        "open file explorer" in command
-        or "open explorer" in command
-    ):
-
-        mikasa_speak(
-            "Opening File Explorer."
-        )
-
-        subprocess.Popen(
-            "explorer.exe"
-        )
-
-        return True
-
-
-    if command.startswith("search "):
-
-        query = command[7:].strip()
-
-        google_search(query)
-
-        return True
-
-
-    if command.startswith("youtube search "):
-
-        query = command.replace(
-            "youtube search ",
-            "",
-            1
-        ).strip()
-
-        youtube_search(query)
-
-        return True
-
-
-    if (
-        command.startswith("play ")
-        or command.startswith("play song ")
-    ):
-
-        if command.startswith("play song "):
-
-            song = command.replace(
-                "play song ",
-                "",
-                1
-            ).strip()
-
-        else:
-
-            song = command.replace(
-                "play ",
-                "",
-                1
-            ).strip()
-
-        play_song(song)
-
-        return True
-
-
-    if "time" in command:
-
-        current_time = datetime.datetime.now().strftime(
-            "%I:%M %p"
-        )
-
-        mikasa_speak(
-            "The current time is "
-            + current_time
-        )
-
-        return True
-
-
-    if "date" in command:
-
-        today = datetime.datetime.now().strftime(
-            "%d %B %Y"
-        )
-
-        mikasa_speak(
-            "Today's date is "
-            + today
-        )
-
-        return True
-
-
-
-    if command == "day" or "what day" in command:
-
-        today = datetime.datetime.now().strftime(
-            "%A"
-        )
-
-        mikasa_speak(
-            "Today is "
-            + today
-        )
-
-        return True
-
-
-    if (
-        "volume up" in command
-        or "increase volume" in command
-    ):
-
-        volume_up()
-
-        return True
-
-
-    if (
-        "volume down" in command
-        or "decrease volume" in command
-    ):
-
-        volume_down()
-
-        return True
-
-
-    if "mute" in command:
-
-        mute_volume()
-
-        return True
-
-
-    if (
-        "battery" in command
-        or "battery percentage" in command
-    ):
+    if "battery" in command:
 
         battery_status()
-
         return True
 
+    # SCREENSHOT
+
     if (
-        "take screenshot" in command
-        or "screenshot" in command
+        "screenshot" in command
         or "capture screen" in command
     ):
 
         take_screenshot()
-
         return True
 
+    # CLIPBOARD
+
+    if "clipboard" in command:
+
+        read_clipboard()
+        return True
+
+    # WEATHER
 
     if (
         "weather" in command
@@ -1013,142 +1238,282 @@ def handle_command(command):
     ):
 
         weather()
+        return True
+
+    # TIME
+
+    if "time" in command:
+
+        tell_time()
+        return True
+
+    # DATE
+
+    if "date" in command:
+
+        tell_date()
+        return True
+
+    # DAY
+
+    if command == "day" or "what day" in command:
+
+        tell_day()
+        return True
+
+    # VOLUME
+
+    if command in ["volume up", "increase volume"]:
+
+        volume_up()
+        return True
+
+    if command in ["volume down", "decrease volume"]:
+
+        volume_down()
+        return True
+
+    if command in ["mute", "mute volume"]:
+
+        mute_volume()
+        return True
+
+    # SEARCH GOOGLE
+
+    if command.startswith("search "):
+
+        google_search(command[7:].strip())
+        return True
+
+    # YOUTUBE SEARCH
+
+    if command.startswith("youtube search "):
+
+        youtube_search(
+            command[len("youtube search "):].strip()
+        )
 
         return True
 
+    # PLAY SONG
 
+    if command.startswith("play "):
 
-    if (
-        "shutdown computer" in command
-        or "shutdown pc" in command
-        or command == "shutdown"
-    ):
+        song = command[len("play "):].strip()
+
+        if song.startswith("song "):
+            song = song[5:].strip()
+
+        play_song(song)
+        return True
+
+    # OPEN WEBSITES
+
+    websites = {
+
+        "google": "https://www.google.com",
+
+        "youtube": "https://www.youtube.com",
+
+        "chatgpt": "https://chatgpt.com",
+
+        "gmail": "https://mail.google.com",
+
+        "instagram": "https://www.instagram.com",
+
+        "whatsapp": "https://web.whatsapp.com",
+
+        "spotify": "https://open.spotify.com"
+
+    }
+
+    for name, url in websites.items():
+
+        if command in [
+            f"open {name}",
+            name
+        ]:
+
+            mikasa_speak("Opening " + name)
+
+            open_chrome(url)
+
+            return True
+
+    # OPEN CHROME
+
+    if command == "open chrome":
+
+        mikasa_speak("Opening Chrome.")
+
+        open_chrome()
+
+        return True
+
+    # OPEN APPLICATIONS
+
+    if command in [
+        "open vscode",
+        "open vs code",
+        "open visual studio code"
+    ]:
+
+        open_application("vscode")
+        return True
+
+    applications = [
+        "notepad",
+        "calculator",
+        "file explorer",
+        "paint"
+    ]
+
+    for application in applications:
+
+        if command == "open " + application:
+
+            open_application(application)
+            return True
+
+    # OPEN FOLDERS
+
+    folders = [
+        "downloads",
+        "documents",
+        "desktop",
+        "pictures",
+        "music"
+    ]
+
+    for folder in folders:
+
+        if command == "open " + folder:
+
+            open_folder(folder)
+            return True
+
+    # WINDOWS CONTROL
+
+    if command in ["shutdown", "shutdown pc", "shutdown computer"]:
 
         shutdown_pc()
-
         return True
 
-
-    if (
-        "restart computer" in command
-        or "restart pc" in command
-        or command == "restart"
-    ):
+    if command in ["restart", "restart pc", "restart computer"]:
 
         restart_pc()
-
         return True
 
-
-
-    if (
-        "cancel shutdown" in command
-        or "abort shutdown" in command
-    ):
+    if command in ["cancel shutdown", "abort shutdown"]:
 
         cancel_shutdown()
-
         return True
 
+    if command in ["lock computer", "lock pc"]:
 
-
-    if (
-        "lock computer" in command
-        or "lock pc" in command
-    ):
-
-        mikasa_speak(
-            "Locking the computer."
-        )
-
-        ctypes.windll.user32.LockWorkStation()
-
+        lock_pc()
         return True
 
+    if command in ["sleep computer", "sleep pc"]:
 
-
-    if (
-        "sleep computer" in command
-        or "sleep pc" in command
-    ):
-
-        mikasa_speak(
-            "Putting the computer to sleep."
-        )
-
-        ctypes.windll.powrprof.SetSuspendState(
-            0,
-            1,
-            0
-        )
-    ask_ai(command)
-
-    return True
-      
-
-
-    if (
-        "what can you do" in command
-        or "help me" in command
-        or "mikasa commands" in command
-    ):
-
-        show_help()
-
+        sleep_pc()
         return True
 
-
-   
-    if (
-        "hello mikasa" in command
-        or "hi mikasa" in command
-        or command == "hello"
-        or command == "hi"
-    ):
-
-        mikasa_speak(
-            "Hello bro. How can I help you?"
-        )
-
-        return True
-
-
-   
+    # FALLBACK
 
     ask_ai(command)
 
     return True
 
 
+# =====================================================
+# MAIN PROGRAM
+# =====================================================
 
 def main():
 
+    global running
+
+    print("\n====================================")
+    print("       MIKASA AI ASSISTANT")
+    print("====================================")
+
     mikasa_speak(
-        "Hello, I am Mikasa."
+        "Hello. I am Mikasa."
     )
 
     mikasa_speak(
-        "I am ready. You can directly give me commands."
+        "Your desktop assistant is ready."
     )
 
-  
+    # Reminder background thread
 
-    running = True
+    reminder_thread = threading.Thread(
+        target=reminder_worker,
+        daemon=True
+    )
+
+    reminder_thread.start()
+
+    # Select input mode
+
+    print("\nSelect input mode:")
+    print("1. Voice mode")
+    print("2. Text mode")
+
+    mode = input("Enter 1 or 2: ").strip()
+
+    voice_mode = mode != "2"
+
+    if voice_mode:
+
+        mikasa_speak("Voice mode activated.")
+
+    else:
+
+        mikasa_speak("Text mode activated.")
+
+    # Main loop
 
     while running:
 
-        command = listen()
+        try:
 
-        if not command:
+            if voice_mode:
 
-            continue
+                command = listen()
 
-        running = handle_command(command)
+            else:
 
-    print()
+                command = text_input()
+
+            if not command:
+                continue
+
+            running = handle_command(command)
+
+        except KeyboardInterrupt:
+
+            mikasa_speak("Mikasa stopped.")
+            break
+
+        except Exception as e:
+
+            print("Main loop error:", e)
+
+            mikasa_speak(
+                "Something went wrong. Please try again."
+            )
+
+    print("\n====================================")
     print("Mikasa stopped.")
     print("Program closed.")
+    print("====================================")
 
+
+# =====================================================
+# START
+# =====================================================
 
 if __name__ == "__main__":
 
